@@ -1,85 +1,105 @@
 /**
- * RAG pipeline — indexing + retrieval + generation
+ * RAG pipeline — Vercel-compatible implementation
  *
- * Diagnostic logging is prefixed with [RAG] so you can grep it in the terminal.
- * ChromaDB errors are non-fatal for indexing; if retrieval fails the LLM answers
- * from its own medical knowledge so the chat never shows a dead-end message.
+ * Storage  : Firestore `chunks` collection (no ChromaDB server required)
+ * Retrieval: In-process TF-IDF ranking (no embedding model download)
+ * Generation: Groq LLaMA 3.3 70B
+ *
+ * Chunk document ID format: `{documentId}_{chunkIndex}`
+ * Chunk collection        : `chunks`
  */
 
 import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
-import { HuggingFaceTransformersEmbeddings } from "@langchain/community/embeddings/huggingface_transformers";
-import { Chroma } from "@langchain/community/vectorstores/chroma";
-import { ChatGroq } from "@langchain/groq";
+import { ChatGroq }       from "@langchain/groq";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
-import { Document } from "@langchain/core/documents";
-import { ChromaClient, DefaultEmbeddingFunction } from "chromadb";
-import pdfParse from "pdf-parse";
+import pdfParse           from "pdf-parse";
+import { getAdminDb }     from "./firebase-admin";
 
-// ── Config ────────────────────────────────────────────────────────────────────
-export const COLLECTION_NAME = "medimind_documents";
-const CHROMA_URL = process.env.CHROMA_URL || "http://localhost:8000";
-
-// ── Singleton embeddings ──────────────────────────────────────────────────────
-let embeddingsInstance: HuggingFaceTransformersEmbeddings | null = null;
-
-function getEmbeddings(): HuggingFaceTransformersEmbeddings {
-  if (!embeddingsInstance) {
-    console.log("[RAG] Initialising HuggingFace embeddings (Xenova/all-MiniLM-L6-v2)…");
-    embeddingsInstance = new HuggingFaceTransformersEmbeddings({
-      model: "Xenova/all-MiniLM-L6-v2",
-    });
-  }
-  return embeddingsInstance;
+// ── Types ─────────────────────────────────────────────────────────────────────
+interface Chunk {
+  documentId: string;
+  fileName:   string;
+  content:    string;
+  chunkIndex: number;
 }
 
-// ── ChromaDB health check ─────────────────────────────────────────────────────
-export async function checkChromaHealth(): Promise<boolean> {
-  try {
-    const client = new ChromaClient({ path: CHROMA_URL });
-    await client.heartbeat();
-    return true;
-  } catch {
-    return false;
+// ── TF-IDF similarity ─────────────────────────────────────────────────────────
+function scoreChunk(query: string, content: string): number {
+  const stop = new Set(["the","a","an","is","in","of","to","and","or","for","with","on","at","by","from","be","are","was","were"]);
+
+  const tokenise = (s: string) =>
+    s.toLowerCase()
+     .replace(/[^a-z0-9\s]/g, " ")
+     .split(/\s+/)
+     .filter((w) => w.length > 2 && !stop.has(w));
+
+  const qTerms   = tokenise(query);
+  const cWords   = tokenise(content);
+  const cTotal   = cWords.length || 1;
+
+  // Term frequency map for the chunk
+  const tf: Record<string, number> = {};
+  for (const w of cWords) tf[w] = (tf[w] ?? 0) + 1;
+
+  let score = 0;
+  for (const t of qTerms) {
+    if (tf[t]) score += (tf[t] / cTotal) * 10;
   }
+
+  // Bonus: exact phrase hit in content
+  if (content.toLowerCase().includes(query.toLowerCase())) score += 3;
+
+  return score;
 }
 
-// ── Diagnostic: count chunks in collection ────────────────────────────────────
-export async function getCollectionStats(): Promise<{ count: number; collections: string[] }> {
-  try {
-    const client  = new ChromaClient({ path: CHROMA_URL });
-    // listCollections() returns string[] in chromadb v1.10.x
-    const allCols: string[] = await client.listCollections();
-    console.log("[RAG] All ChromaDB collections:", JSON.stringify(allCols));
+// ── Store chunks in Firestore ─────────────────────────────────────────────────
+export async function storeChunks(chunks: Chunk[]): Promise<void> {
+  const db    = getAdminDb();
+  const batch = db.batch();
 
-    let count = 0;
-    try {
-      const ef  = new DefaultEmbeddingFunction();
-      const col = await client.getCollection({ name: COLLECTION_NAME, embeddingFunction: ef });
-      count     = await col.count();
-      console.log(`[RAG] Collection "${COLLECTION_NAME}" has ${count} chunks`);
-    } catch {
-      console.log(`[RAG] Collection "${COLLECTION_NAME}" does not exist yet`);
-    }
-
-    return { count, collections: allCols };
-  } catch (e) {
-    console.error("[RAG] ChromaDB not reachable:", (e as Error).message);
-    return { count: 0, collections: [] };
+  for (const chunk of chunks) {
+    const id  = `${chunk.documentId}_${chunk.chunkIndex}`;
+    const ref = db.collection("chunks").doc(id);
+    batch.set(ref, chunk);
   }
+
+  await batch.commit();
+  console.log(`[RAG] Stored ${chunks.length} chunks in Firestore`);
+}
+
+// ── Delete all chunks for a document ──────────────────────────────────────────
+export async function deleteChunks(documentId: string): Promise<void> {
+  const db   = getAdminDb();
+  const snap = await db
+    .collection("chunks")
+    .where("documentId", "==", documentId)
+    .get();
+
+  const batch = db.batch();
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
+  console.log(`[RAG] Deleted ${snap.size} chunks for documentId=${documentId}`);
+}
+
+// ── Count chunks ──────────────────────────────────────────────────────────────
+export async function getChunkCount(): Promise<number> {
+  const db   = getAdminDb();
+  const snap = await db.collection("chunks").count().get();
+  return snap.data().count;
 }
 
 // ── Index a PDF buffer ────────────────────────────────────────────────────────
 export async function indexDocument(
   pdfBuffer: Buffer,
   documentId: string,
-  fileName: string
+  fileName:   string
 ): Promise<number> {
-  console.log(`[RAG] indexDocument called — file: "${fileName}", id: ${documentId}, bufferSize: ${pdfBuffer.length} bytes`);
+  console.log(`[RAG] indexDocument — "${fileName}" (${pdfBuffer.length} bytes)`);
 
-  // 1. Parse PDF text
+  // 1. Extract text
   const parsed = await pdfParse(pdfBuffer);
-  const text = parsed.text.trim();
-  console.log(`[RAG] Extracted ${text.length} chars of text from PDF`);
+  const text   = parsed.text.trim();
+  console.log(`[RAG] Extracted ${text.length} chars`);
 
   if (!text) throw new Error("No text found in PDF");
 
@@ -88,34 +108,28 @@ export async function indexDocument(
     chunkSize:    800,
     chunkOverlap: 100,
   });
+  const langDocs = await splitter.createDocuments([text]);
+  console.log(`[RAG] Created ${langDocs.length} chunks`);
 
-  const docs: Document[] = await splitter.createDocuments(
-    [text],
-    [{ documentId, fileName, source: fileName }]
-  );
-  console.log(`[RAG] Created ${docs.length} chunks for "${fileName}"`);
+  if (langDocs.length === 0) throw new Error("No chunks created");
 
-  if (docs.length === 0) throw new Error("No chunks created from PDF text");
+  // 3. Store in Firestore
+  const chunks: Chunk[] = langDocs.map((d, i) => ({
+    documentId,
+    fileName,
+    content:    d.pageContent,
+    chunkIndex: i,
+  }));
 
-  // 3. Store in ChromaDB
-  console.log(`[RAG] Storing chunks into ChromaDB collection "${COLLECTION_NAME}" at ${CHROMA_URL}…`);
-  await Chroma.fromDocuments(docs, getEmbeddings(), {
-    collectionName: COLLECTION_NAME,
-    url:            CHROMA_URL,
-  });
-
-  // 4. Verify
-  const stats = await getCollectionStats();
-  console.log(`[RAG] After indexing — total chunks in collection: ${stats.count}`);
-
-  return docs.length;
+  await storeChunks(chunks);
+  return chunks.length;
 }
 
 // ── Query the RAG pipeline ────────────────────────────────────────────────────
 export async function queryRAG(
   question: string
 ): Promise<{ answer: string; sources: { fileName: string; excerpt: string }[] }> {
-  console.log(`[RAG] queryRAG called — question: "${question}"`);
+  console.log(`[RAG] queryRAG — "${question}"`);
 
   const llm = new ChatGroq({
     model:       "llama-3.3-70b-versatile",
@@ -124,63 +138,55 @@ export async function queryRAG(
     maxTokens:   1024,
   });
 
-  // ── 1. Try ChromaDB retrieval ─────────────────────────────────────────────
-  let relevantDocs: Document[] = [];
-  let chromaAvailable = false;
-
+  // ── 1. Retrieve chunks from Firestore ─────────────────────────────────────
+  let allChunks: Chunk[] = [];
   try {
-    const healthy = await checkChromaHealth();
-    if (!healthy) throw new Error("ChromaDB not reachable");
-    chromaAvailable = true;
+    const db   = getAdminDb();
+    const snap = await db
+      .collection("chunks")
+      .limit(300)   // safety cap — well within Vercel timeout
+      .get();
 
-    // Check collection exists and has documents before similarity search
-    const stats = await getCollectionStats();
-    console.log(`[RAG] Pre-query stats — chunks: ${stats.count}, collections: ${JSON.stringify(stats.collections)}`);
-
-    if (stats.count > 0) {
-      const vectorStore = new Chroma(getEmbeddings(), {
-        collectionName: COLLECTION_NAME,
-        url:            CHROMA_URL,
-      });
-
-      relevantDocs = await vectorStore.similaritySearch(question, 5);
-      console.log(`[RAG] similaritySearch returned ${relevantDocs.length} docs for "${question}"`);
-      relevantDocs.forEach((d, i) =>
-        console.log(`  [${i + 1}] file=${d.metadata.fileName} excerpt="${d.pageContent.substring(0, 80)}…"`)
-      );
-    } else {
-      console.log("[RAG] Collection is empty — skipping vector search, using LLM fallback");
-    }
+    allChunks = snap.docs.map((d) => d.data() as Chunk);
+    console.log(`[RAG] Fetched ${allChunks.length} chunks from Firestore`);
   } catch (err) {
-    console.error("[RAG] Vector retrieval error:", (err as Error).message);
+    console.error("[RAG] Firestore fetch error:", (err as Error).message);
   }
 
-  // ── 2. Answer with context if we have chunks ──────────────────────────────
-  if (relevantDocs.length > 0) {
-    const context = relevantDocs
-      .map((doc, i) => `[Source ${i + 1}] ${doc.pageContent}`)
+  // ── 2. TF-IDF ranking ────────────────────────────────────────────────────
+  const ranked = allChunks
+    .map((c) => ({ chunk: c, score: scoreChunk(question, c.content) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  console.log(`[RAG] Top-5 scored chunks: ${ranked.map(r => r.score.toFixed(2)).join(", ")}`);
+
+  // ── 3. Answer with context ────────────────────────────────────────────────
+  if (ranked.length > 0) {
+    const context = ranked
+      .map((r, i) => `[Source ${i + 1}] ${r.chunk.content}`)
       .join("\n\n---\n\n");
 
     const response = await llm.invoke([
-      new SystemMessage(`You are MediMind, an intelligent AI medical assistant. Answer questions accurately and clearly based ONLY on the provided context from medical documents.
+      new SystemMessage(`You are MediMind, an intelligent AI medical assistant. Answer questions clearly and accurately based on the provided context from medical documents.
 
 Guidelines:
-- Answer based strictly on the provided context
+- Base your answer on the provided context
 - Be precise, professional, and concise
-- If the answer is not in the context, say: "This specific information is not in the uploaded documents, but based on general medical knowledge: ..." and provide a brief answer
+- If the answer isn't fully in the context, say so clearly then give a brief general answer
 - Use simple, patient-friendly language
-- Structure longer answers with bullet points
+- Use bullet points for clarity
 
 Context from medical documents:
 ${context}`),
       new HumanMessage(question),
     ]);
 
-    const sources = relevantDocs.map((doc) => ({
-      fileName: doc.metadata.fileName || "Medical Document",
-      excerpt:  doc.pageContent.substring(0, 200) + "…",
+    const sources = ranked.map((r) => ({
+      fileName: r.chunk.fileName,
+      excerpt:  r.chunk.content.substring(0, 200) + "…",
     }));
-
     const uniqueSources = sources.filter(
       (s, i, arr) => arr.findIndex((x) => x.fileName === s.fileName) === i
     );
@@ -188,35 +194,41 @@ ${context}`),
     return { answer: response.content as string, sources: uniqueSources };
   }
 
-  // ── 3. Fallback: LLM answers from general medical knowledge ──────────────
-  // This runs when: (a) ChromaDB is down, (b) collection is empty, or
-  // (c) no relevant chunks found. Never show a dead-end error to the user.
-  console.log("[RAG] No context available — using Groq direct answer (general medical knowledge)");
+  // ── 4. Fallback — LLM answers from general knowledge ─────────────────────
+  const noDocsNote = allChunks.length === 0
+    ? "*(No documents indexed yet — answering from general medical knowledge. Upload PDFs in the Admin panel to enable document-specific answers.)*\n\n"
+    : "*(No closely matching content found in uploaded documents — answering from general medical knowledge.)*\n\n";
 
-  const fallbackNote = chromaAvailable
-    ? "*(Answer based on general medical knowledge — upload more documents to get document-specific answers.)*\n\n"
-    : "*(ChromaDB is offline — answering from general knowledge. Start ChromaDB to enable document search.)*\n\n";
+  console.log("[RAG] No relevant chunks — using Groq general-knowledge fallback");
 
-  const fallbackResponse = await llm.invoke([
-    new SystemMessage(`You are MediMind, an AI medical assistant. Answer the user's medical question using your general medical knowledge. Be accurate, clear, and helpful. Use simple patient-friendly language. Structure answers with bullet points when appropriate. Always remind the user to consult a healthcare professional for personal medical advice.`),
+  const fallback = await llm.invoke([
+    new SystemMessage(
+      "You are MediMind, an AI medical assistant. Answer the user's medical question using your general knowledge. Be accurate, clear, and helpful. Use simple patient-friendly language. Always remind the user to consult a healthcare professional for personal medical advice."
+    ),
     new HumanMessage(question),
   ]);
 
-  return {
-    answer:  fallbackNote + (fallbackResponse.content as string),
-    sources: [],
-  };
+  return { answer: noDocsNote + (fallback.content as string), sources: [] };
 }
 
-// ── Delete document chunks from ChromaDB ──────────────────────────────────────
-export async function deleteDocumentFromChroma(documentId: string): Promise<void> {
+// ── Legacy exports (kept for backward compat with debug/reindex routes) ────────
+export const COLLECTION_NAME = "chunks";
+
+export async function checkChromaHealth(): Promise<boolean> {
+  // ChromaDB removed — Firestore is always available if Firebase Admin is configured
+  return true;
+}
+
+export async function getCollectionStats(): Promise<{ count: number; collections: string[] }> {
   try {
-    const client = new ChromaClient({ path: CHROMA_URL });
-    const ef     = new DefaultEmbeddingFunction();
-    const col    = await client.getCollection({ name: COLLECTION_NAME, embeddingFunction: ef });
-    await col.delete({ where: { documentId: { $eq: documentId } } });
-    console.log(`[RAG] Deleted chunks for documentId=${documentId}`);
-  } catch (e) {
-    console.warn("[RAG] deleteDocumentFromChroma skipped:", (e as Error).message);
+    const count = await getChunkCount();
+    return { count, collections: ["chunks (Firestore)"] };
+  } catch {
+    return { count: 0, collections: [] };
   }
+}
+
+/** @deprecated Use deleteChunks() instead */
+export async function deleteDocumentFromChroma(documentId: string): Promise<void> {
+  return deleteChunks(documentId);
 }

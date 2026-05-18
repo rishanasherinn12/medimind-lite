@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminDb } from "@/lib/firebase-admin";
+import { getAdminDb, getAdminStorage } from "@/lib/firebase-admin";
 import { indexDocument } from "@/lib/rag";
-import path from "path";
-import fs from "fs/promises";
+
+export const runtime    = "nodejs";
+export const maxDuration = 60; // seconds — Vercel Pro; ignored on Hobby (10s cap)
 
 // ── GET /api/documents ────────────────────────────────────────────────────────
 export async function GET() {
   try {
-    const snapshot = await adminDb
+    const db       = getAdminDb();
+    const snapshot = await db
       .collection("documents")
       .orderBy("uploadedAt", "desc")
       .get();
@@ -19,7 +21,7 @@ export async function GET() {
 
     return NextResponse.json({ documents });
   } catch (error) {
-    console.error("[GET /api/documents] error:", error);
+    console.error("[GET /api/documents]", error);
     return NextResponse.json({ error: "Failed to fetch documents" }, { status: 500 });
   }
 }
@@ -31,128 +33,96 @@ export async function GET() {
 //   fileSize    — file size in bytes
 //   uploadedBy  — Firebase UID of the uploader
 //
-// We read the PDF server-side so the client never needs Firebase Storage
-// security rules. ChromaDB indexing is attempted but is non-fatal — if
-// ChromaDB is not running the document is still saved to Firestore as "ready".
+// No filesystem writes — PDF is kept in memory, stored in Firebase Storage,
+// and text chunks are stored in Firestore. Fully Vercel-compatible.
 export async function POST(req: NextRequest) {
   try {
-    const contentType = req.headers.get("content-type") || "";
+    const contentType = req.headers.get("content-type") ?? "";
 
-    // ── Accept FormData (new client) ─────────────────────────────────────────
-    if (contentType.includes("multipart/form-data")) {
-      const formData = await req.formData();
-
-      const fileField  = formData.get("file");
-      const fileName   = (formData.get("fileName")   as string | null) ?? "document.pdf";
-      const fileSize   = Number(formData.get("fileSize") ?? 0);
-      const uploadedBy = (formData.get("uploadedBy") as string | null) ?? "unknown";
-
-      if (!fileField || typeof fileField === "string") {
-        return NextResponse.json({ error: "No file provided" }, { status: 400 });
-      }
-
-      console.log(`[POST /api/documents] FormData upload — "${fileName}" (${fileSize} bytes) by ${uploadedBy}`);
-
-      // Convert the Web API File/Blob → Node Buffer for pdf-parse
-      const arrayBuffer = await (fileField as File).arrayBuffer();
-      const buffer      = Buffer.from(arrayBuffer);
-
-      // Pre-create Firestore document so the client can see "processing" status
-      const docRef = adminDb.collection("documents").doc();
-      await docRef.set({
-        fileName,
-        storagePath: `documents/${docRef.id}/${fileName}`,
-        fileSize,
-        uploadedBy,
-        uploadedAt: new Date().toISOString(),
-        status: "processing",
-        chunkCount: 0,
-      });
-
-      // Persist PDF to disk so it can be re-indexed later if ChromaDB was down
-      const uploadsDir = path.join(process.cwd(), "uploads");
-      await fs.mkdir(uploadsDir, { recursive: true });
-      const pdfPath = path.join(uploadsDir, `${docRef.id}.pdf`);
-      await fs.writeFile(pdfPath, buffer);
-      console.log(`[POST /api/documents] PDF saved to disk: ${pdfPath}`);
-
-      // Attempt ChromaDB indexing — non-fatal if ChromaDB is not running
-      let chunkCount = 0;
-      let indexError  = "";
-      try {
-        chunkCount = await indexDocument(buffer, docRef.id, fileName);
-        console.log(`[POST /api/documents] Indexed ${chunkCount} chunks for "${fileName}"`);
-      } catch (ragErr) {
-        indexError = ragErr instanceof Error ? ragErr.message : String(ragErr);
-        console.warn(`[POST /api/documents] ChromaDB indexing skipped (${indexError}) — document saved as ready anyway`);
-      }
-
-      // Mark as ready whether or not ChromaDB succeeded
-      await docRef.update({
-        status: "ready",
-        chunkCount,
-        ...(indexError ? { indexError } : {}),
-      });
-
-      return NextResponse.json({
-        success: true,
-        documentId: docRef.id,
-        chunkCount,
-        ...(indexError ? { warning: "Document saved but ChromaDB indexing failed. Start ChromaDB to enable RAG." } : {}),
-      });
+    if (!contentType.includes("multipart/form-data")) {
+      return NextResponse.json({ error: "Expected multipart/form-data" }, { status: 415 });
     }
 
-    // ── Accept JSON (legacy: already-uploaded to Firebase Storage) ────────────
-    if (contentType.includes("application/json")) {
-      const body = await req.json();
-      const { storagePath, downloadURL, fileName, fileSize, documentId, uploadedBy } = body;
+    const formData = await req.formData();
+    const fileField  = formData.get("file");
+    const fileName   = (formData.get("fileName")   as string | null) ?? "document.pdf";
+    const fileSize   = Number(formData.get("fileSize") ?? 0);
+    const uploadedBy = (formData.get("uploadedBy") as string | null) ?? "unknown";
 
-      if (!storagePath || !fileName || !documentId) {
-        return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
-      }
-
-      console.log(`[POST /api/documents] JSON upload — "${fileName}" (${documentId})`);
-
-      // Save metadata first
-      await adminDb.collection("documents").doc(documentId).set({
-        fileName,
-        storagePath,
-        downloadURL: downloadURL ?? null,
-        fileSize: fileSize ?? 0,
-        uploadedBy: uploadedBy ?? "unknown",
-        uploadedAt: new Date().toISOString(),
-        status: "processing",
-        chunkCount: 0,
-      });
-
-      // Download PDF from Firebase Storage via Admin SDK and index it
-      let chunkCount = 0;
-      let indexError  = "";
-      try {
-        const { adminStorage } = await import("@/lib/firebase-admin");
-        const bucket = adminStorage.bucket();
-        const [buffer] = await bucket.file(storagePath).download();
-        chunkCount = await indexDocument(Buffer.from(buffer), documentId, fileName);
-      } catch (ragErr) {
-        indexError = ragErr instanceof Error ? ragErr.message : String(ragErr);
-        console.warn(`[POST /api/documents] RAG/storage error (${indexError})`);
-      }
-
-      await adminDb.collection("documents").doc(documentId).update({
-        status: "ready",
-        chunkCount,
-        ...(indexError ? { indexError } : {}),
-      });
-
-      return NextResponse.json({ success: true, documentId, chunkCount });
+    if (!fileField || typeof fileField === "string") {
+      return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    return NextResponse.json({ error: "Unsupported content-type" }, { status: 415 });
+    console.log(`[POST /api/documents] "${fileName}" (${fileSize} bytes) by ${uploadedBy}`);
+
+    // Convert Blob → Node Buffer (stays in memory — no filesystem touch)
+    const arrayBuffer = await (fileField as File).arrayBuffer();
+    const buffer      = Buffer.from(arrayBuffer);
+
+    const db     = getAdminDb();
+    const docRef = db.collection("documents").doc();
+
+    const storagePath = `documents/${docRef.id}/${fileName}`;
+
+    // Persist metadata immediately so the UI sees the document right away
+    await docRef.set({
+      fileName,
+      storagePath,
+      fileSize,
+      uploadedBy,
+      uploadedAt: new Date().toISOString(),
+      status:     "processing",
+      chunkCount: 0,
+    });
+
+    // ── Upload PDF to Firebase Storage ──────────────────────────────────────
+    // Non-fatal — if Storage isn't configured the RAG still works via Firestore chunks
+    let storageOk = false;
+    try {
+      const bucket = getAdminStorage().bucket();
+      const file   = bucket.file(storagePath);
+      await file.save(buffer, {
+        metadata: {
+          contentType: "application/pdf",
+          metadata:    { uploadedBy },
+        },
+      });
+      storageOk = true;
+      console.log(`[POST /api/documents] Uploaded to Firebase Storage: ${storagePath}`);
+    } catch (storageErr) {
+      console.warn("[POST /api/documents] Firebase Storage upload skipped:", (storageErr as Error).message);
+    }
+
+    // ── Index PDF text into Firestore chunks ────────────────────────────────
+    let chunkCount = 0;
+    let indexError = "";
+    try {
+      chunkCount = await indexDocument(buffer, docRef.id, fileName);
+      console.log(`[POST /api/documents] Indexed ${chunkCount} chunks for "${fileName}"`);
+    } catch (ragErr) {
+      indexError = (ragErr as Error).message;
+      console.error("[POST /api/documents] Indexing failed:", indexError);
+    }
+
+    // Mark document as ready
+    await docRef.update({
+      status:     indexError ? "error" : "ready",
+      chunkCount,
+      storageOk,
+      ...(indexError ? { indexError } : {}),
+    });
+
+    return NextResponse.json({
+      success:    !indexError,
+      documentId: docRef.id,
+      chunkCount,
+      ...(indexError ? { error: indexError } : {}),
+    });
 
   } catch (error) {
-    console.error("[POST /api/documents] error:", error);
+    console.error("[POST /api/documents] Fatal:", error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to process document" },
+      { error: (error as Error).message ?? "Failed to process document" },
       { status: 500 }
     );
   }

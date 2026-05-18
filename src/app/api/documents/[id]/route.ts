@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminDb, adminStorage } from "@/lib/firebase-admin";
-import { deleteDocumentFromChroma } from "@/lib/rag";
+import { getAdminDb, getAdminStorage } from "@/lib/firebase-admin";
+import { deleteChunks } from "@/lib/rag";
+
+export const runtime = "nodejs";
 
 // DELETE /api/documents/[id]
 export async function DELETE(
@@ -10,7 +12,8 @@ export async function DELETE(
   const { id } = params;
 
   try {
-    const docRef = adminDb.collection("documents").doc(id);
+    const db      = getAdminDb();
+    const docRef  = db.collection("documents").doc(id);
     const docSnap = await docRef.get();
 
     if (!docSnap.exists) {
@@ -19,23 +22,26 @@ export async function DELETE(
 
     const data = docSnap.data()!;
 
-    // Delete from Firebase Storage
+    // 1. Delete PDF from Firebase Storage (non-fatal)
     try {
-      const bucket = adminStorage.bucket();
+      const bucket = getAdminStorage().bucket();
       await bucket.file(data.storagePath).delete();
-    } catch {
-      // File might already be deleted
+      console.log(`[DELETE /api/documents/${id}] Removed from Storage: ${data.storagePath}`);
+    } catch (err) {
+      console.warn(`[DELETE /api/documents/${id}] Storage delete skipped:`, (err as Error).message);
     }
 
-    // Delete embeddings from ChromaDB
-    await deleteDocumentFromChroma(id);
+    // 2. Delete text chunks from Firestore `chunks` collection
+    await deleteChunks(id);
 
-    // Delete from Firestore
+    // 3. Delete document metadata
     await docRef.delete();
+    console.log(`[DELETE /api/documents/${id}] Document "${data.fileName}" fully deleted`);
 
     return NextResponse.json({ success: true });
+
   } catch (error) {
-    console.error("DELETE /api/documents/[id] error:", error);
+    console.error(`[DELETE /api/documents/${id}]`, error);
     return NextResponse.json({ error: "Failed to delete document" }, { status: 500 });
   }
 }

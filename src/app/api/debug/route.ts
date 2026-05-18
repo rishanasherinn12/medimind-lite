@@ -1,87 +1,76 @@
 /**
  * GET /api/debug?q=Diabetes
  *
- * Returns full RAG pipeline diagnostics:
- *  - ChromaDB health
- *  - Collection stats (chunk count, collection names)
- *  - Retrieval results for the test query
- *  - LLM reachability
+ * Full RAG pipeline diagnostic — Firestore chunk stats, retrieval test, Groq ping.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { checkChromaHealth, getCollectionStats, COLLECTION_NAME } from "@/lib/rag";
-import { Chroma } from "@langchain/community/vectorstores/chroma";
-import { HuggingFaceTransformersEmbeddings } from "@langchain/community/embeddings/huggingface_transformers";
+import { getAdminDb } from "@/lib/firebase-admin";
+import { getChunkCount } from "@/lib/rag";
 import { ChatGroq } from "@langchain/groq";
 import { HumanMessage } from "@langchain/core/messages";
-import path from "path";
-import fs from "fs/promises";
 
 export const runtime = "nodejs";
 
+type Chunk = { documentId: string; fileName: string; content: string; chunkIndex: number };
+
 export async function GET(req: NextRequest) {
   const query = req.nextUrl.searchParams.get("q") || "Diabetes";
-  const CHROMA_URL = process.env.CHROMA_URL || "http://localhost:8000";
 
   const report: Record<string, unknown> = {
-    timestamp:      new Date().toISOString(),
-    testQuery:      query,
-    collectionName: COLLECTION_NAME,
-    chromaUrl:      CHROMA_URL,
+    timestamp:   new Date().toISOString(),
+    testQuery:   query,
+    storageType: "Firestore chunks collection",
   };
 
-  // 1. ChromaDB health
-  report.chromaHealthy = await checkChromaHealth();
-
-  // 2. Collection stats
-  const stats = await getCollectionStats();
-  report.totalChunks  = stats.count;
-  report.collections  = stats.collections;
-
-  // 3. Uploads on disk
-  const uploadsDir = path.join(process.cwd(), "uploads");
+  // 1. Chunk count
   try {
-    const files = await fs.readdir(uploadsDir);
-    report.uploadedFiles = files;
-  } catch {
-    report.uploadedFiles = [];
+    report.totalChunks = await getChunkCount();
+    report.firestoreOk = true;
+  } catch (e) {
+    report.firestoreOk    = false;
+    report.firestoreError = (e as Error).message;
+    report.totalChunks    = 0;
   }
 
-  // 4. Similarity search
+  // 2. Retrieval test — score chunks against the query by simple keyword match
   report.retrievalResults = [];
-  if (report.chromaHealthy && stats.count > 0) {
+  if ((report.totalChunks as number) > 0) {
     try {
-      const embeddings = new HuggingFaceTransformersEmbeddings({
-        model: "Xenova/all-MiniLM-L6-v2",
-      });
-      const vectorStore = new Chroma(embeddings, {
-        collectionName: COLLECTION_NAME,
-        url: CHROMA_URL,
-      });
-      const docs = await vectorStore.similaritySearch(query, 3);
-      report.retrievalResults = docs.map((d) => ({
-        fileName: d.metadata.fileName,
-        excerpt:  d.pageContent.substring(0, 200),
-        metadata: d.metadata,
-      }));
-      report.retrievalCount = docs.length;
+      const db   = getAdminDb();
+      const snap = await db.collection("chunks").limit(100).get();
+      const all  = snap.docs.map((d) => d.data() as Chunk);
+
+      const q = query.toLowerCase();
+      const scored = all
+        .map((c) => ({
+          fileName: c.fileName,
+          score: (c.content.toLowerCase().split(q).length - 1),
+          excerpt: c.content.substring(0, 150),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 3);
+
+      report.retrievalResults = scored;
+      report.retrievalCount   = scored.length;
     } catch (e) {
       report.retrievalError = (e as Error).message;
     }
   }
 
-  // 5. Groq reachability
+  // 3. Groq ping
   try {
     const llm = new ChatGroq({
-      model: "llama-3.3-70b-versatile",
-      apiKey: process.env.GROQ_API_KEY,
-      maxTokens: 30,
+      model:     "llama-3.3-70b-versatile",
+      apiKey:    process.env.GROQ_API_KEY,
+      maxTokens: 10,
     });
     await llm.invoke([new HumanMessage("Say: ok")]);
     report.groqReachable = true;
   } catch (e) {
     report.groqReachable = false;
-    report.groqError = (e as Error).message;
+    report.groqError     = (e as Error).message;
   }
 
-  return NextResponse.json(report, { status: 200 });
+  return NextResponse.json(report);
 }
