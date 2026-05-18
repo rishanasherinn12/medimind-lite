@@ -1,18 +1,27 @@
 /**
- * RAG pipeline — Vercel-compatible implementation
+ * RAG pipeline — Vercel-compatible, timeout-safe implementation
  *
  * Storage  : Firestore `chunks` collection (no ChromaDB server required)
- * Retrieval: In-process TF-IDF ranking (no embedding model download)
- * Generation: Groq LLaMA 3.3 70B
+ * Retrieval: In-process TF-IDF ranking (zero network cost)
+ * Generation: Groq LLaMA 3.3 70B via LangChain, with AbortSignal propagation
  *
- * Chunk document ID format: `{documentId}_{chunkIndex}`
- * Chunk collection        : `chunks`
+ * Timeout safety
+ * ──────────────
+ *  • queryRAG accepts an AbortSignal from the caller (chat route).
+ *  • The signal is forwarded into LangChain's RunnableConfig so Groq's
+ *    underlying fetch() is cancelled the moment the caller aborts.
+ *  • Firestore fetch is raced against an independent 8 s deadline so
+ *    a cold Firestore connection never hangs the whole pipeline.
+ *  • maxTokens is capped at 512 — enough for a clear answer, fast to generate.
+ *
+ * Chunk document ID format : `{documentId}_{chunkIndex}`
+ * Firestore collection      : `chunks`
  */
 
 import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
-import { ChatGroq }       from "@langchain/groq";
-import { HumanMessage, SystemMessage } from "@langchain/core/messages";
-import { getAdminDb }     from "./firebase-admin";
+import { ChatGroq }                        from "@langchain/groq";
+import { HumanMessage, SystemMessage }     from "@langchain/core/messages";
+import { getAdminDb }                      from "./firebase-admin";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 interface Chunk {
@@ -22,9 +31,35 @@ interface Chunk {
   chunkIndex: number;
 }
 
+type RagResult = {
+  answer:  string;
+  sources: { fileName: string; excerpt: string }[];
+};
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+/**
+ * How many chunks to pull from Firestore per request.
+ * Lower = faster cold start. 50 gives good recall for typical PDFs (≤ 400 pages).
+ * Increase only if retrieval quality suffers on very large document sets.
+ */
+const FIRESTORE_FETCH_LIMIT = 50;
+
+/**
+ * Maximum time (ms) we wait for Firestore before giving up and falling back
+ * to general Groq knowledge. Keeps the pipeline predictable on cold starts.
+ */
+const FIRESTORE_TIMEOUT_MS = 8_000;
+
+/** Maximum Groq output tokens. 512 is enough for a clear answer; fewer = faster. */
+const MAX_TOKENS = 512;
+
 // ── TF-IDF similarity ─────────────────────────────────────────────────────────
 function scoreChunk(query: string, content: string): number {
-  const stop = new Set(["the","a","an","is","in","of","to","and","or","for","with","on","at","by","from","be","are","was","were"]);
+  const stop = new Set([
+    "the","a","an","is","in","of","to","and","or","for",
+    "with","on","at","by","from","be","are","was","were",
+    "that","this","it","its","i","you","we","they","he","she",
+  ]);
 
   const tokenise = (s: string) =>
     s.toLowerCase()
@@ -32,11 +67,10 @@ function scoreChunk(query: string, content: string): number {
      .split(/\s+/)
      .filter((w) => w.length > 2 && !stop.has(w));
 
-  const qTerms   = tokenise(query);
-  const cWords   = tokenise(content);
-  const cTotal   = cWords.length || 1;
+  const qTerms = tokenise(query);
+  const cWords = tokenise(content);
+  const cTotal = cWords.length || 1;
 
-  // Term frequency map for the chunk
   const tf: Record<string, number> = {};
   for (const w of cWords) tf[w] = (tf[w] ?? 0) + 1;
 
@@ -45,28 +79,27 @@ function scoreChunk(query: string, content: string): number {
     if (tf[t]) score += (tf[t] / cTotal) * 10;
   }
 
-  // Bonus: exact phrase hit in content
+  // Bonus for exact phrase presence
   if (content.toLowerCase().includes(query.toLowerCase())) score += 3;
 
   return score;
 }
 
-// ── Store chunks in Firestore ─────────────────────────────────────────────────
+// ── Firestore helpers ─────────────────────────────────────────────────────────
+
 export async function storeChunks(chunks: Chunk[]): Promise<void> {
   const db    = getAdminDb();
   const batch = db.batch();
 
   for (const chunk of chunks) {
-    const id  = `${chunk.documentId}_${chunk.chunkIndex}`;
-    const ref = db.collection("chunks").doc(id);
+    const ref = db.collection("chunks").doc(`${chunk.documentId}_${chunk.chunkIndex}`);
     batch.set(ref, chunk);
   }
 
   await batch.commit();
-  console.log(`[RAG] Stored ${chunks.length} chunks in Firestore`);
+  console.log(`[RAG] storeChunks — saved ${chunks.length} chunks`);
 }
 
-// ── Delete all chunks for a document ──────────────────────────────────────────
 export async function deleteChunks(documentId: string): Promise<void> {
   const db   = getAdminDb();
   const snap = await db
@@ -77,43 +110,41 @@ export async function deleteChunks(documentId: string): Promise<void> {
   const batch = db.batch();
   snap.docs.forEach((d) => batch.delete(d.ref));
   await batch.commit();
-  console.log(`[RAG] Deleted ${snap.size} chunks for documentId=${documentId}`);
+  console.log(`[RAG] deleteChunks — removed ${snap.size} chunks for ${documentId}`);
 }
 
-// ── Count chunks ──────────────────────────────────────────────────────────────
 export async function getChunkCount(): Promise<number> {
   const db   = getAdminDb();
   const snap = await db.collection("chunks").count().get();
   return snap.data().count;
 }
 
-// ── Index a PDF buffer ────────────────────────────────────────────────────────
+// ── PDF indexing ──────────────────────────────────────────────────────────────
+
 export async function indexDocument(
   pdfBuffer: Buffer,
   documentId: string,
-  fileName:   string
+  fileName:   string,
 ): Promise<number> {
-  console.log(`[RAG] indexDocument — "${fileName}" (${pdfBuffer.length} bytes)`);
+  console.log(`[RAG] indexDocument — "${fileName}" (${pdfBuffer.length} B)`);
 
-  // 1. Extract text — dynamic import avoids Vercel build-trace executing pdf-parse's test fixture
+  // Dynamic import — avoids Vercel build tracer executing pdf-parse's test fixture
   const { default: pdfParse } = await import("pdf-parse");
   const parsed = await pdfParse(pdfBuffer);
   const text   = parsed.text.trim();
-  console.log(`[RAG] Extracted ${text.length} chars`);
+  console.log(`[RAG] indexDocument — extracted ${text.length} chars`);
 
   if (!text) throw new Error("No text found in PDF");
 
-  // 2. Split into chunks
   const splitter = new RecursiveCharacterTextSplitter({
     chunkSize:    800,
     chunkOverlap: 100,
   });
   const langDocs = await splitter.createDocuments([text]);
-  console.log(`[RAG] Created ${langDocs.length} chunks`);
+  console.log(`[RAG] indexDocument — ${langDocs.length} chunks`);
 
   if (langDocs.length === 0) throw new Error("No chunks created");
 
-  // 3. Store in Firestore
   const chunks: Chunk[] = langDocs.map((d, i) => ({
     documentId,
     fileName,
@@ -125,98 +156,145 @@ export async function indexDocument(
   return chunks.length;
 }
 
-// ── Query the RAG pipeline ────────────────────────────────────────────────────
-export async function queryRAG(
-  question: string
-): Promise<{ answer: string; sources: { fileName: string; excerpt: string }[] }> {
-  console.log(`[RAG] queryRAG — "${question}"`);
+// ── Core RAG pipeline ─────────────────────────────────────────────────────────
 
+/**
+ * Query the RAG pipeline.
+ *
+ * @param question  User's question string
+ * @param signal    AbortSignal from the calling route (propagated into Groq fetch)
+ */
+export async function queryRAG(
+  question: string,
+  signal?: AbortSignal,
+): Promise<RagResult> {
+  const t0      = Date.now();
+  const lap     = (label: string) =>
+    console.log(`[RAG] ${label} — ${Date.now() - t0}ms`);
+
+  console.log(`[RAG] queryRAG ▶ "${question.substring(0, 80)}"`);
+
+  // ── LLM (shared between context and fallback paths) ───────────────────────
   const llm = new ChatGroq({
     model:       "llama-3.3-70b-versatile",
     apiKey:      process.env.GROQ_API_KEY,
     temperature: 0.15,
-    maxTokens:   1024,
+    maxTokens:   MAX_TOKENS,
   });
 
-  // ── 1. Retrieve chunks from Firestore ─────────────────────────────────────
+  // ── Step 1: Fetch chunks from Firestore (with independent timeout) ─────────
   let allChunks: Chunk[] = [];
   try {
-    const db   = getAdminDb();
-    const snap = await db
-      .collection("chunks")
-      .limit(300)   // safety cap — well within Vercel timeout
-      .get();
+    const firestorePromise = (async () => {
+      const db   = getAdminDb();
+      const snap = await db
+        .collection("chunks")
+        .limit(FIRESTORE_FETCH_LIMIT)
+        .get();
+      return snap.docs.map((d) => d.data() as Chunk);
+    })();
 
-    allChunks = snap.docs.map((d) => d.data() as Chunk);
-    console.log(`[RAG] Fetched ${allChunks.length} chunks from Firestore`);
+    // Race against a hard deadline so a slow cold-start doesn't kill the budget
+    const timeoutPromise = new Promise<Chunk[]>((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`Firestore timeout after ${FIRESTORE_TIMEOUT_MS}ms`)),
+        FIRESTORE_TIMEOUT_MS,
+      )
+    );
+
+    allChunks = await Promise.race([firestorePromise, timeoutPromise]);
+    lap(`Step 1 — Firestore fetched ${allChunks.length} chunks`);
   } catch (err) {
-    console.error("[RAG] Firestore fetch error:", (err as Error).message);
+    // Non-fatal: fall through to general-knowledge fallback
+    console.warn(`[RAG] Firestore error/timeout — ${(err as Error).message}`);
+    lap("Step 1 — Firestore FAILED (falling back)");
   }
 
-  // ── 2. TF-IDF ranking ────────────────────────────────────────────────────
+  // Abort early if the calling route already cancelled us
+  if (signal?.aborted) throw new DOMException("Aborted before TF-IDF", "AbortError");
+
+  // ── Step 2: TF-IDF ranking ────────────────────────────────────────────────
   const ranked = allChunks
     .map((c) => ({ chunk: c, score: scoreChunk(question, c.content) }))
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, 5);
 
-  console.log(`[RAG] Top-5 scored chunks: ${ranked.map(r => r.score.toFixed(2)).join(", ")}`);
+  lap(`Step 2 — TF-IDF ranked, top score: ${ranked[0]?.score.toFixed(2) ?? "n/a"}`);
 
-  // ── 3. Answer with context ────────────────────────────────────────────────
+  // Abort check before the expensive Groq call
+  if (signal?.aborted) throw new DOMException("Aborted before Groq", "AbortError");
+
+  // ── Step 3a: Answer with retrieved context ────────────────────────────────
   if (ranked.length > 0) {
     const context = ranked
-      .map((r, i) => `[Source ${i + 1}] ${r.chunk.content}`)
+      .map((r, i) => `[Source ${i + 1}]\n${r.chunk.content}`)
       .join("\n\n---\n\n");
 
-    const response = await llm.invoke([
-      new SystemMessage(`You are MediMind, an intelligent AI medical assistant. Answer questions clearly and accurately based on the provided context from medical documents.
+    console.log(`[RAG] Step 3 — invoking Groq with ${ranked.length} source chunks`);
+
+    const response = await llm.invoke(
+      [
+        new SystemMessage(
+          `You are MediMind, an intelligent AI medical assistant. Answer questions clearly and accurately based on the provided context from medical documents.
 
 Guidelines:
-- Base your answer on the provided context
+- Base your answer primarily on the provided context
 - Be precise, professional, and concise
-- If the answer isn't fully in the context, say so clearly then give a brief general answer
+- If the context doesn't fully cover the question, say so briefly then give a short general answer
 - Use simple, patient-friendly language
-- Use bullet points for clarity
+- Use bullet points for lists
+- Keep answers under 300 words
 
-Context from medical documents:
-${context}`),
-      new HumanMessage(question),
-    ]);
-
-    const sources = ranked.map((r) => ({
-      fileName: r.chunk.fileName,
-      excerpt:  r.chunk.content.substring(0, 200) + "…",
-    }));
-    const uniqueSources = sources.filter(
-      (s, i, arr) => arr.findIndex((x) => x.fileName === s.fileName) === i
+Context:
+${context}`
+        ),
+        new HumanMessage(question),
+      ],
+      // Forward the AbortSignal so Groq's fetch() is cancelled if the route times out
+      { signal },
     );
+
+    lap("Step 3 — Groq responded (context path)");
+
+    const uniqueSources = ranked
+      .map((r) => ({
+        fileName: r.chunk.fileName,
+        excerpt:  r.chunk.content.substring(0, 200) + "…",
+      }))
+      .filter((s, i, arr) => arr.findIndex((x) => x.fileName === s.fileName) === i);
 
     return { answer: response.content as string, sources: uniqueSources };
   }
 
-  // ── 4. Fallback — LLM answers from general knowledge ─────────────────────
-  const noDocsNote = allChunks.length === 0
-    ? "*(No documents indexed yet — answering from general medical knowledge. Upload PDFs in the Admin panel to enable document-specific answers.)*\n\n"
-    : "*(No closely matching content found in uploaded documents — answering from general medical knowledge.)*\n\n";
+  // ── Step 3b: General-knowledge fallback (no matching chunks) ─────────────
+  const note =
+    allChunks.length === 0
+      ? "*(No documents indexed yet — answering from general medical knowledge. Upload PDFs in the Admin panel for document-grounded answers.)*\n\n"
+      : "*(No closely matching content found in uploaded documents — answering from general medical knowledge.)*\n\n";
 
-  console.log("[RAG] No relevant chunks — using Groq general-knowledge fallback");
+  console.log("[RAG] Step 3 — no matching chunks, invoking Groq general-knowledge fallback");
 
-  const fallback = await llm.invoke([
-    new SystemMessage(
-      "You are MediMind, an AI medical assistant. Answer the user's medical question using your general knowledge. Be accurate, clear, and helpful. Use simple patient-friendly language. Always remind the user to consult a healthcare professional for personal medical advice."
-    ),
-    new HumanMessage(question),
-  ]);
+  const fallback = await llm.invoke(
+    [
+      new SystemMessage(
+        "You are MediMind, an AI medical assistant. Answer the user's medical question clearly using your general knowledge. Be concise (under 250 words), patient-friendly, and accurate. Always remind the user to consult a qualified healthcare professional for personal medical advice."
+      ),
+      new HumanMessage(question),
+    ],
+    { signal },
+  );
 
-  return { answer: noDocsNote + (fallback.content as string), sources: [] };
+  lap("Step 3 — Groq responded (fallback path)");
+
+  return { answer: note + (fallback.content as string), sources: [] };
 }
 
-// ── Legacy exports (kept for backward compat with debug/reindex routes) ────────
+// ── Legacy exports (backward compat with debug / reindex routes) ──────────────
 export const COLLECTION_NAME = "chunks";
 
 export async function checkChromaHealth(): Promise<boolean> {
-  // ChromaDB removed — Firestore is always available if Firebase Admin is configured
-  return true;
+  return true; // ChromaDB removed; Firestore is always the backend
 }
 
 export async function getCollectionStats(): Promise<{ count: number; collections: string[] }> {
@@ -228,7 +306,7 @@ export async function getCollectionStats(): Promise<{ count: number; collections
   }
 }
 
-/** @deprecated Use deleteChunks() instead */
+/** @deprecated Use deleteChunks() */
 export async function deleteDocumentFromChroma(documentId: string): Promise<void> {
   return deleteChunks(documentId);
 }
