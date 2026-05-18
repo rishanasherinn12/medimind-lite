@@ -51,12 +51,4 @@ export function getAdminStorage(): admin.storage.Storage {
   return getApp().storage();
 }
 
-// Convenience aliases (keep backward compat with existing imports)
-export const adminDb      = new Proxy({} as admin.firestore.Firestore, {
-  get: (_, prop) => (getAdminDb() as never)[prop as never],
-});
-export const adminStorage = new Proxy({} as admin.storage.Storage, {
-  get: (_, prop) => (getAdminStorage() as never)[prop as never],
-});
-
 export { admin };

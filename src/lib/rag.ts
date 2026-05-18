@@ -12,7 +12,6 @@
 import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
 import { ChatGroq }       from "@langchain/groq";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
-import pdfParse           from "pdf-parse";
 import { getAdminDb }     from "./firebase-admin";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -96,7 +95,8 @@ export async function indexDocument(
 ): Promise<number> {
   console.log(`[RAG] indexDocument — "${fileName}" (${pdfBuffer.length} bytes)`);
 
-  // 1. Extract text
+  // 1. Extract text — dynamic import avoids Vercel build-trace executing pdf-parse's test fixture
+  const { default: pdfParse } = await import("pdf-parse");
   const parsed = await pdfParse(pdfBuffer);
   const text   = parsed.text.trim();
   console.log(`[RAG] Extracted ${text.length} chars`);

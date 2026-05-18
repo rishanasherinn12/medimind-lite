@@ -78,9 +78,7 @@ FIREBASE_ADMIN_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE
 
 # Groq (console.groq.com)
 GROQ_API_KEY=gsk_...
-
-# ChromaDB (run: docker run -p 8000:8000 chromadb/chroma)
-CHROMA_URL=http://localhost:8000`}</pre>
+`}</pre>
               </div>
             </div>
 
